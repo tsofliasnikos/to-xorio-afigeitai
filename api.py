@@ -18,19 +18,24 @@ app.add_middleware(
 )
 
 api_key = os.getenv("GROQ_API_KEY")
-if not api_key:
-    raise RuntimeError("Λείπει το GROQ_API_KEY από τις ρυθμίσεις περιβάλλοντος!")
+client = Groq(api_key=api_key) if api_key else None
 
-client = Groq(api_key=api_key)
-
-# Διάβασμα του PDF
+# Διάβασμα του PDF με ασφαλή διαχωρισμό σε κομμάτια
 reader = PdfReader("agios_georgios_info.pdf")
 full_text = "\n".join([page.extract_text() or "" for page in reader.pages])
 
-# Χωρισμός ανά ενότητα (με βάση το "---" που βάλαμε στο έγγραφο)
-sections = [s.strip() for s in full_text.split("---") if len(s.strip()) > 40]
+raw_sections = [s.strip() for s in full_text.split("---") if len(s.strip()) > 40]
+if len(raw_sections) < 2:
+    # Εναλλακτικός χωρισμός ανά ~1200 χαρακτήρες αν δεν διαβάστηκαν τα "---"
+    chunk_size = 1200
+    raw_sections = [
+        full_text[i : i + chunk_size].strip()
+        for i in range(0, len(full_text), 1000)
+        if len(full_text[i : i + chunk_size].strip()) > 40
+    ]
 
-# Ελαφρύς ελληνικός analyzer (πιάνει ρίζες λέξεων & χαρακτήρες ώστε να βρίσκει πτώσεις)
+sections = raw_sections if raw_sections else ["Δεν βρέθηκε κείμενο στο PDF."]
+
 vectorizer = TfidfVectorizer(analyzer="char_wb", ngram_range=(3, 5))
 tfidf_matrix = vectorizer.fit_transform(sections)
 
@@ -39,34 +44,44 @@ class QuestionRequest(BaseModel):
 
 @app.get("/")
 def health_check():
-    return {"status": "online", "village": "Agios Georgios Sykousis", "sections_loaded": len(sections)}
+    return {
+        "status": "online",
+        "village": "Agios Georgios Sykousis",
+        "has_groq_key": bool(api_key),
+        "sections_loaded": len(sections),
+    }
 
 @app.post("/ask")
 def ask_guide(req: QuestionRequest):
+    if not client:
+        raise HTTPException(status_code=500, detail="Λείπει το GROQ_API_KEY στον server.")
     if not req.question or not req.question.strip():
         raise HTTPException(status_code=400, detail="Η ερώτηση είναι κενή.")
 
-    # Εύρεση των 3 πιο σχετικών ενοτήτων από το PDF
-    q_vec = vectorizer.transform([req.question])
-    scores = cosine_similarity(q_vec, tfidf_matrix).flatten()
-    top_indices = np.argsort(scores)[::-1][:3]
-    context = "\n\n---\n\n".join([sections[i] for i in top_indices])
+    try:
+        q_vec = vectorizer.transform([req.question])
+        scores = cosine_similarity(q_vec, tfidf_matrix).flatten()
+        top_k = min(3, len(sections))
+        top_indices = np.argsort(scores)[::-1][:top_k]
+        context = "\n\n---\n\n".join([sections[i] for i in top_indices])
 
-    prompt = (
-        "Είσαι ο «Αγιωργούσης», ο φιλόξενος ψηφιακός ξεναγός στην εφαρμογή περιήγησης για τον Άγιο Γεώργιο Συκούσης Χίου. "
-        "Απάντησε στην ερώτηση του επισκέπτη στα Ελληνικά, ζεστά, καθαρά και περιεκτικά (3-5 προτάσεις), "
-        "βασιζόμενος ΑΠΟΚΛΕΙΣΤΙΚΑ στις παρακάτω πληροφορίες του οδηγού. "
-        "Μην επινοείς ιστορικά στοιχεία που δεν αναφέρονται στο κείμενο. "
-        "Αν η απάντηση δεν υπάρχει στις πληροφορίες, πες ευγενικά: "
-        "«Δεν έχω αυτή την πληροφορία στον οδηγό μου, αλλά μπορείς να με ρωτήσεις για οποιοδήποτε από τα 11 σημεία του χωριού μας!»\n\n"
-        f"ΠΛΗΡΟΦΟΡΙΕΣ ΟΔΗΓΟΥ:\n{context}\n\n"
-        f"ΕΡΩΤΗΣΗ ΕΠΙΣΚΕΠΤΗ: {req.question}"
-    )
+        prompt = (
+            "Είσαι ο «Αγιωργούσης», ο φιλόξενος ψηφιακός ξεναγός στην εφαρμογή περιήγησης για τον Άγιο Γεώργιο Συκούσης Χίου. "
+            "Απάντησε στην ερώτηση του επισκέπτη στα Ελληνικά, ζεστά, καθαρά και περιεκτικά (3-5 προτάσεις), "
+            "βασιζόμενος ΑΠΟΚΛΕΙΣΤΙΚΑ στις παρακάτω πληροφορίες του οδηγού. "
+            "Μην επινοείς ιστορικά στοιχεία που δεν αναφέρονται στο κείμενο. "
+            "Αν η απάντηση δεν υπάρχει στις πληροφορίες, πες ευγενικά: "
+            "«Δεν έχω αυτή την πληροφορία στον οδηγό μου, αλλά μπορείς να με ρωτήσεις για οποιοδήποτε από τα 11 σημεία του χωριού μας!»\n\n"
+            f"ΠΛΗΡΟΦΟΡΙΕΣ ΟΔΗΓΟΥ:\n{context}\n\n"
+            f"ΕΡΩΤΗΣΗ ΕΠΙΣΚΕΠΤΗ: {req.question}"
+        )
 
-    chat_completion = client.chat.completions.create(
-        messages=[{"role": "user", "content": prompt}],
-        model="llama-3.1-8b-instant",
-        temperature=0.2,
-    )
+        chat_completion = client.chat.completions.create(
+            messages=[{"role": "user", "content": prompt}],
+            model="llama-3.1-8b-instant",
+            temperature=0.2,
+        )
 
-    return {"answer": chat_completion.choices[0].message.content}
+        return {"answer": chat_completion.choices[0].message.content}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
