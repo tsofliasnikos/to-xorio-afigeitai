@@ -20,13 +20,33 @@ app.add_middleware(
 api_key = os.getenv("GROQ_API_KEY")
 client = Groq(api_key=api_key) if api_key else None
 
+# Αυτόματη επιλογή ενεργού μοντέλου από τον λογαριασμό σου στο Groq
+ACTIVE_MODEL = "llama-3.3-70b-versatile"
+if client:
+    try:
+        available = [m.id for m in client.models.list().data]
+        preferred = [
+            "llama-3.3-70b-versatile",
+            "llama-3.1-8b-instant",
+            "meta-llama/llama-4-scout-17b-16e-instruct",
+            "gemma2-9b-it",
+            "qwen/qwen3-32b",
+            "mixtral-8x7b-32768",
+        ]
+        chosen = next((m for m in preferred if m in available), None)
+        if not chosen:
+            chat_models = [m for m in available if "whisper" not in m and "guard" not in m and "tts" not in m]
+            chosen = chat_models[0] if chat_models else ACTIVE_MODEL
+        ACTIVE_MODEL = chosen
+    except Exception:
+        pass
+
 # Διάβασμα του PDF με ασφαλή διαχωρισμό σε κομμάτια
 reader = PdfReader("agios_georgios_info.pdf")
 full_text = "\n".join([page.extract_text() or "" for page in reader.pages])
 
 raw_sections = [s.strip() for s in full_text.split("---") if len(s.strip()) > 40]
 if len(raw_sections) < 2:
-    # Εναλλακτικός χωρισμός ανά ~1200 χαρακτήρες αν δεν διαβάστηκαν τα "---"
     chunk_size = 1200
     raw_sections = [
         full_text[i : i + chunk_size].strip()
@@ -48,6 +68,7 @@ def health_check():
         "status": "online",
         "village": "Agios Georgios Sykousis",
         "has_groq_key": bool(api_key),
+        "active_model": ACTIVE_MODEL,
         "sections_loaded": len(sections),
     }
 
@@ -78,7 +99,7 @@ def ask_guide(req: QuestionRequest):
 
         chat_completion = client.chat.completions.create(
             messages=[{"role": "user", "content": prompt}],
-            model="llama-3.1-8b-instant",
+            model=ACTIVE_MODEL,
             temperature=0.2,
         )
 
